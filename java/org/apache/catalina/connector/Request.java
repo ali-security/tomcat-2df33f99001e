@@ -132,6 +132,12 @@ public class Request implements HttpServletRequest {
 
     private static final String HTTP_UPGRADE_HEADER_NAME = "upgrade";
 
+    /**
+     * The default value of the maximum number of locales to parse from the Accept-Language header(s). Must match the
+     * default of the maxLocaleCount attribute of the Connector with which a Request is associated.
+     */
+    private static final int DEFAULT_MAX_LOCALE_COUNT = 10;
+
     private static final Log log = LogFactory.getLog(Request.class);
 
 
@@ -430,6 +436,11 @@ public class Request implements HttpServletRequest {
 
     protected Boolean asyncSupported = null;
 
+    /**
+     * Has HttpServletRequest.upgrade() been called for this request?
+     */
+    private boolean upgradeRequested = false;
+
     private HttpServletRequest applicationRequest = null;
 
 
@@ -519,6 +530,7 @@ public class Request implements HttpServletRequest {
         }
 
         asyncSupported = null;
+        upgradeRequested = false;
         if (asyncContext != null) {
             asyncContext.recycle();
             asyncContext = null;
@@ -574,6 +586,23 @@ public class Request implements HttpServletRequest {
      */
     public void setConnector(Connector connector) {
         this.connector = connector;
+    }
+
+
+    /**
+     * The maximum number of locales permitted for a request. The Accept-Language header value is untrusted input
+     * bounded only by the maximum header size so the number of locales is bounded by default to limit the
+     * per-request processing and the number of distinct locales exposed to web applications and internal components.
+     * Locales beyond this limit are ignored when the locales are parsed. A value of less than zero means no limit.
+     *
+     * @return the maximum number of locales permitted for this request
+     */
+    private int getMaxLocaleCount() {
+        Connector connector = getConnector();
+        if (connector == null) {
+            return DEFAULT_MAX_LOCALE_COUNT;
+        }
+        return connector.getMaxLocaleCount();
     }
 
 
@@ -1680,6 +1709,10 @@ public class Request implements HttpServletRequest {
             throw ise;
         }
 
+        if (upgradeRequested) {
+            throw new IllegalStateException(sm.getString("coyoteRequest.asyncAfterUpgrade"));
+        }
+
         if (asyncContext == null) {
             asyncContext = new AsyncContextImpl(this);
         }
@@ -1723,6 +1756,26 @@ public class Request implements HttpServletRequest {
         }
 
         return asyncContext.isStarted();
+    }
+
+    private boolean isAsyncError() {
+        AsyncContextImpl asyncContext = this.asyncContext;
+        if (asyncContext == null) {
+            return false;
+        }
+
+        /*
+         * An error triggered on a container thread (e.g. the Servlet threw an exception after calling startAsync()) is
+         * not reported as an async error by the processor while AsyncListener.onError() is being called so also check
+         * whether error processing has started for the AsyncContext.
+         */
+        if (asyncContext.isErrorProcessingStarted()) {
+            return true;
+        }
+
+        AtomicBoolean result = new AtomicBoolean(false);
+        coyoteRequest.action(ActionCode.ASYNC_IS_ERROR, result);
+        return result.get();
     }
 
     public boolean isAsyncDispatching() {
@@ -1995,6 +2048,25 @@ public class Request implements HttpServletRequest {
     @Override
     public <T extends HttpUpgradeHandler> T upgrade(Class<T> httpUpgradeHandlerClass)
             throws IOException, ServletException {
+        if (upgradeRequested) {
+            throw new IllegalStateException(sm.getString("coyoteRequest.upgradeAfterUpgrade"));
+        }
+        /*
+         * Upgrade is permitted while asynchronous processing is in progress. The upgrade completes the asynchronous
+         * processing so it must be called before the application calls AsyncContext.complete() or
+         * AsyncContext.dispatch().
+         */
+        if (isAsyncCompleting() || isAsyncDispatching()) {
+            throw new IllegalStateException(sm.getString("coyoteRequest.upgradeAfterAsyncEnd"));
+        }
+        // An error has occurred (e.g. AsyncListener.onError() is being called) so upgrading is no longer appropriate
+        if (isAsyncError()) {
+            throw new IllegalStateException(sm.getString("coyoteRequest.upgradeAfterAsyncError"));
+        }
+        if (response.isCommitted()) {
+            throw new IllegalStateException(sm.getString("coyoteRequest.upgradeAfterCommit"));
+        }
+
         T handler;
         InstanceManager instanceManager = null;
         try {
@@ -2010,16 +2082,37 @@ public class Request implements HttpServletRequest {
                 IllegalArgumentException | NoSuchMethodException | SecurityException e) {
             throw new ServletException(e);
         }
-        UpgradeToken upgradeToken = new UpgradeToken(handler, getContext(), instanceManager,
-                getUpgradeProtocolName(httpUpgradeHandlerClass));
+        try {
+            UpgradeToken upgradeToken = new UpgradeToken(handler, getContext(), instanceManager,
+                    getUpgradeProtocolName(httpUpgradeHandlerClass));
 
-        coyoteRequest.action(ActionCode.UPGRADE, upgradeToken);
+            // This will fail if the protocol does not support HTTP upgrade
+            coyoteRequest.action(ActionCode.UPGRADE, upgradeToken);
+        } catch (Throwable t) {
+            ExceptionUtils.handleThrowable(t);
+            // The handler has been created but nothing will use it so it needs to be destroyed
+            destroyUpgradeHandler(instanceManager, handler);
+            throw t;
+        }
+        upgradeRequested = true;
 
         // Output required by RFC2616. Protocol specific headers should have
         // already been set.
         response.setStatus(HttpServletResponse.SC_SWITCHING_PROTOCOLS);
 
         return handler;
+    }
+
+
+    private void destroyUpgradeHandler(InstanceManager instanceManager, HttpUpgradeHandler handler) {
+        if (instanceManager != null) {
+            try {
+                instanceManager.destroyInstance(handler);
+            } catch (Throwable t) {
+                ExceptionUtils.handleThrowable(t);
+                log.warn(sm.getString("coyoteRequest.upgradeHandlerDestroyFail"), t);
+            }
+        }
     }
 
 
@@ -2038,9 +2131,15 @@ public class Request implements HttpServletRequest {
         }
 
         if (result == null) {
-            // Ugly but use the class name - it is better than nothing
+            /*
+             * Use the class name temporarily. It will be replaced at the end of Servlet.service() by the upgrade header
+             * field value.
+             */
             result = httpUpgradeHandlerClass.getName();
+        } else {
+            result = result.trim();
         }
+
         return result;
     }
 
@@ -3429,8 +3528,14 @@ public class Request implements HttpServletRequest {
 
         // Process the quality values in highest->lowest order (due to
         // negating the Double value when creating the key)
+        int maxLocaleCount = getMaxLocaleCount();
         for (ArrayList<Locale> list : locales.values()) {
             for (Locale locale : list) {
+                if (maxLocaleCount > -1 && this.locales.size() >= maxLocaleCount) {
+                    // Ignore any locales beyond the limit
+                    log.info(sm.getString("coyoteRequest.tooManyLocales", Integer.valueOf(maxLocaleCount)));
+                    return;
+                }
                 addLocale(locale);
             }
         }
@@ -3445,9 +3550,27 @@ public class Request implements HttpServletRequest {
      */
     protected void parseLocalesHeader(String value, TreeMap<Double,ArrayList<Locale>> locales) {
 
+        // Determine how many more entries are of interest. One more than the
+        // maximum is parsed so that a header that exceeds the limit can be
+        // detected and logged. Parsing no further entries once the limit is
+        // reached avoids creating Locale objects for entries that can never
+        // be used.
+        int maxLocaleCount = getMaxLocaleCount();
+        int maxElements = -1;
+        if (maxLocaleCount > -1) {
+            int current = 0;
+            for (ArrayList<Locale> list : locales.values()) {
+                current += list.size();
+            }
+            maxElements = maxLocaleCount + 1 - current;
+            if (maxElements < 1) {
+                return;
+            }
+        }
+
         List<AcceptLanguage> acceptLanguages;
         try {
-            acceptLanguages = AcceptLanguage.parse(new StringReader(value));
+            acceptLanguages = AcceptLanguage.parse(new StringReader(value), maxElements);
         } catch (IOException e) {
             // Mal-formed headers are ignore. Do the same in the unlikely event
             // of an IOException.
